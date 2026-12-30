@@ -1,0 +1,49 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: cobalt_springs
+      POSTGRES_USER: cobalt
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cobalt_dev_password_change_me}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cobalt -d cobalt_springs"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      APP_ENV: production
+      LOG_LEVEL: INFO
+      DATABASE_URL: postgresql+psycopg2://cobalt:${POSTGRES_PASSWORD:-cobalt_dev_password_change_me}@db:5432/cobalt_springs
+      DEFAULT_TENANT_ID: cobalt-springs
+      DATA_DIR: data
+      AUTO_INGEST_ON_STARTUP: "true"
+      AUTH_REQUIRED: ${AUTH_REQUIRED:-true}
+      API_BEARER_TOKEN: ${API_BEARER_TOKEN:-change-me-local-dev-token}
+      ADMIN_STATUS_TOKEN: ${ADMIN_STATUS_TOKEN:-}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+volumes:
+  pgdata:

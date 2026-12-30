@@ -1,0 +1,35 @@
+databases:
+  - name: cobalt-springs-db
+    plan: free
+    databaseName: cobalt_springs
+    user: cobalt
+
+services:
+  - type: web
+    name: cobalt-springs-ingestion-service
+    runtime: docker
+    plan: free
+    healthCheckPath: /ready
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: DATABASE_URL
+        fromDatabase:
+          name: cobalt-springs-db
+          property: connectionString
+      - key: DEFAULT_TENANT_ID
+        value: cobalt-springs
+      - key: DATA_DIR
+        value: data
+      - key: AUTO_INGEST_ON_STARTUP
+        value: "false"
+      - key: AUTH_REQUIRED
+        value: "true"
+      - key: API_BEARER_TOKEN
+        sync: false
+      - key: ADMIN_STATUS_TOKEN
+        sync: false
+      - key: CORS_ALLOWED_ORIGINS
+        value: ""

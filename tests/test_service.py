@@ -726,7 +726,7 @@ def test_ingest_rejects_arbitrary_data_dir_override_by_default(db_url: str):
         assert res.status_code == 403
 
 
-def test_admin_status_token_enforcement(db_url: str):
+def test_admin_status_token_enforcement(client: TestClient, db_url: str):
     admin_secret = "admin-only-secret-token"
     settings = Settings(
         app_env="production",
@@ -736,10 +736,6 @@ def test_admin_status_token_enforcement(db_url: str):
         api_bearer_token=TOKEN_A,
         admin_status_token=admin_secret,
     )
-    from app.database import Base, init_db
-
-    engine = init_db(settings)
-    Base.metadata.create_all(bind=engine)
     app = create_app(settings=settings)
     with TestClient(app) as secured_client:
         assert secured_client.get("/api/v1/admin/status").status_code == 401

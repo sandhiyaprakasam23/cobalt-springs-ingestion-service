@@ -86,7 +86,7 @@ Copy-Item .env.example .env
 docker compose up --build
 ```
 
-Docker Compose starts PostgreSQL 16, runs `alembic upgrade head`, idempotently ingests `cobalt-springs` from `data/`, and starts Uvicorn on `http://localhost:8000`.
+Docker Compose starts PostgreSQL 16, mounts your local `data/` directory into the API container read-only (`./data:/app/data:ro`, keeping source data out of the Docker image and Git), runs `alembic upgrade head`, idempotently ingests `cobalt-springs` from `/app/data`, and starts Uvicorn on `http://localhost:8000`.
 
 ## Local Setup — Windows PowerShell (Without Docker)
 
@@ -151,22 +151,33 @@ Invoke-RestMethod -Method Post -Uri "http://localhost:8000/api/v1/tenants/cobalt
 python -m pytest -v
 ```
 
-To run the exact same suite against PostgreSQL:
+To run the exact same suite against PostgreSQL (requires a dedicated test database whose name contains `test`; `tests/conftest.py` enforces this safety guard before dropping tables):
 ```powershell
-$env:TEST_DATABASE_URL = "postgresql+psycopg2://cobalt:<password>@localhost:5432/cobalt_springs_test"
+$env:TEST_DATABASE_URL = "postgresql+psycopg2://<user>:<url-encoded-password>@127.0.0.1:5432/cobalt_db_test"
 python -m pytest -v
 ```
+
+**Latest verification results:**
+- PostgreSQL verification against `cobalt_db_test`: **`21 passed, 0 failed`**.
 
 ## Deployment (Render Blueprint)
 
 This repository includes `render.yaml` and a production `Dockerfile`. Deployment has **not** been executed from this environment because it requires your hosting account and assessment bearer token.
 
 To deploy on Render:
-1. Push this repository to GitHub (confirm `.env` is ignored).
+1. Push this repository to GitHub (confirm `.env` and `data/` are excluded by `.gitignore`).
 2. In Render, choose **New → Blueprint** and select the repo (`render.yaml` provisions PostgreSQL + the Docker web service).
-3. Set the secret environment variable `API_BEARER_TOKEN` in Render (never commit it).
-4. Render automatically builds the Docker image, runs `alembic upgrade head`, idempotently ingests `cobalt-springs` data (`AUTO_INGEST_ON_STARTUP=true`), checks `/ready`, and serves Uvicorn.
-5. Verify live URLs: `/health`, `/ready`, `/api/v1/admin/status`, and an authenticated `/api/v1/tenants/cobalt-springs/members` call.
+3. Set the secret environment variable `API_BEARER_TOKEN` in Render (and optionally `ADMIN_STATUS_TOKEN`); never commit secrets.
+4. `render.yaml` sets `AUTO_INGEST_ON_STARTUP=false`. Automatic startup ingestion is intentionally disabled because `data/` is excluded from the public GitHub repository and Docker image layers, preventing member/claims JSON files from being exposed or baked into builds. Render runs `alembic upgrade head`, starts Uvicorn, and verifies `/ready`.
+5. **Secure local-to-Render ingestion:** From your local machine (where `data/` stays safely outside Git), run `scripts/ingest.py` against Render's hosted **External PostgreSQL Connection URL** (append `?sslmode=require` if not already present; `app/config.py` auto-normalizes `postgres://` and `postgresql://` to `postgresql+psycopg2://`, and the shell env var overrides `.env`):
+   ```powershell
+   $env:DATABASE_URL = "<render-external-postgres-url>?sslmode=require"
+   python scripts\ingest.py --tenant cobalt-springs --data-dir data
+   # Re-run to confirm idempotency (inserted_count: 0, updated_count: 0, unchanged_count: 115, claims_inserted_count: 0, claims_unchanged_count: 4)
+   python scripts\ingest.py --tenant cobalt-springs --data-dir data
+   ```
+   Clear the variable from your shell when finished (`Remove-Item Env:DATABASE_URL`). Never paste or commit the hosted connection URL or credentials.
+6. Verify live URLs: `/health`, `/ready`, `/api/v1/admin/status` (no PII), an authenticated `/api/v1/tenants/cobalt-springs/members` call, and a `422` block on a `do_not_contact` member.
 
 ## Key Assumptions
 - The 7 local JSON files in `data/` are the authoritative initial export; external `.example` URLs are never called.
@@ -182,7 +193,7 @@ To deploy on Render:
 - Unknown-member claims and records missing required fields are rejected and recorded in `ingest_runs.rejected_count` and `validation_summary`.
 
 ## Known Limitations
-- Local verification on this Windows machine ran against SQLite because Docker and PostgreSQL (`psql`) were not installed locally; run `docker compose up --build` or test against PostgreSQL before final submission.
+- Automated tests verified against local PostgreSQL (`cobalt_db_test`, `21 passed, 0 failed`); Docker Desktop was not installed on this machine to execute a local container build before deployment.
 - Synchronous ingestion runs inside the HTTP request; see [ARCHITECTURE.md](ARCHITECTURE.md) for scaling to 5M records/tenant.
 - Single-tenant API token or static JSON token map is used rather than a full OAuth2/OIDC identity provider.
 

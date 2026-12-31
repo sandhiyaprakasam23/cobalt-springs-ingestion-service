@@ -29,10 +29,44 @@ class IngestRequest(BaseModel):
     )
 
 
+class IngestV2Request(BaseModel):
+    data_dir: str | None = Field(
+        default=None,
+        description="Optional override path containing members_v2_overlap.json (disabled unless allowed).",
+    )
+    payload: dict[str, Any] | None = Field(
+        default=None,
+        description="Optional inline Atlasyn v2 delivery JSON (feed_version, delivery_id, records).",
+    )
+
+
+class ConsentClearanceRequest(BaseModel):
+    authorized_by: str = Field(..., min_length=2, max_length=128)
+    reason: str = Field(..., min_length=5, max_length=500)
+    confirmation: Literal[True] = Field(
+        ...,
+        description="Explicit human confirmation required to lift a sticky opt-out.",
+    )
+
+
+class ConsentClearanceResponse(BaseModel):
+    tenant_id: str
+    member_id: str
+    previous_opt_out_sticky: bool
+    consent_opt_out_sticky: bool
+    consent_outreach: str
+    is_callable: bool
+    authorized_by: str
+    cleared_at: datetime
+    audit_event_id: str
+
+
 class IngestRunResponse(BaseModel):
     run_id: str
     tenant_id: str
     status: str
+    feed_version: str | None = "1"
+    delivery_id: str | None = None
     snapshot_date: date | None = None
     total_member_records: int
     total_claim_records: int
@@ -112,9 +146,16 @@ class MemberDetailResponse(MemberSummaryResponse):
     consent_phone: bool | None = None
     consent_sms: bool | None = None
     do_not_contact: bool | None = None
+    consent_outreach: str | None = None
+    consent_opt_out_sticky: bool = False
+    consent_cleared_at: datetime | None = None
+    consent_cleared_by: str | None = None
     deceased_date: date | None = None
     source_snapshot_date: date | None = None
     source_page: int | None = None
+    feed_version: str | None = "1"
+    source_updated_at_utc: datetime | None = None
+    field_timestamps: dict[str, str] | None = None
     claims: list[ClaimSummary] = Field(default_factory=list)
     contact_outcomes: list[ContactOutcomeResponse] = Field(default_factory=list)
     created_at: datetime

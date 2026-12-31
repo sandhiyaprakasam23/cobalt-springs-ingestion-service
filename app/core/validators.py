@@ -10,9 +10,18 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 PHONE_PATTERN = re.compile(r"^\(\d{3}\) \d{3}-\d{4}$")
+PHONE_PATTERN_DASH = re.compile(r"^\d{3}-\d{3}-\d{4}$")
 PLACEHOLDER_PHONES = frozenset({"N/A", "NA", "NONE", "UNKNOWN", "NULL", "-"})
 ALLOWED_OUTCOMES = frozenset({"reached", "voicemail", "no_answer", "wrong_number"})
+V2_OUTCOME_MAP: dict[str, str] = {
+    "reached": "reached",
+    "voicemail": "voicemail",
+    "left_voicemail": "voicemail",
+    "no_answer": "no_answer",
+    "wrong_number": "wrong_number",
+}
 ALLOWED_SEX = frozenset({"F", "M", "X", "U", "O"})
+ALLOWED_V2_CONSENT = frozenset({"granted", "revoked"})
 
 REQUIRED_MEMBER_FIELDS = (
     "member_id",
@@ -38,9 +47,21 @@ def classify_phone(value: Any) -> tuple[bool, str | None]:
     digits = re.sub(r"\D", "", stripped)
     if digits and set(digits) == {"0"}:
         return False, "all_zeros"
-    if not PHONE_PATTERN.match(value):
+    if not (PHONE_PATTERN.match(value) or PHONE_PATTERN_DASH.match(value)):
         return False, "malformed_format"
     return True, None
+
+
+def normalize_v2_outcome(value: Any) -> tuple[str | None, str | None]:
+    """Map Atlasyn v2 outcome codes to canonical v1 outcome names without discarding unknowns."""
+    if value is None:
+        return None, None
+    if not isinstance(value, str) or not value.strip():
+        return None, "invalid_outcome_value"
+    key = value.strip().lower()
+    if key in V2_OUTCOME_MAP:
+        return V2_OUTCOME_MAP[key], None
+    return value.strip(), "unknown_outcome_value"
 
 
 def parse_iso_timestamp_utc(value: Any) -> tuple[datetime | None, str | None]:

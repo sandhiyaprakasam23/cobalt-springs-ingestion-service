@@ -89,10 +89,17 @@ class Member(Base):
     consent_phone: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     consent_sms: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     do_not_contact: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    consent_outreach: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    consent_opt_out_sticky: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    consent_cleared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    consent_cleared_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     deceased_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     source_snapshot_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     source_page: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    feed_version: Mapped[str | None] = mapped_column(String(16), nullable=True, default="1")
+    source_updated_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    field_timestamps: Mapped[dict[str, str] | None] = mapped_column(JSON, nullable=True)
 
     payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     data_quality_flags: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
@@ -179,6 +186,8 @@ class IngestRun(Base):
         String(64), ForeignKey("tenants.tenant_id", ondelete="RESTRICT"), nullable=False
     )
     status: Mapped[str] = mapped_column(String(32), nullable=False)
+    feed_version: Mapped[str | None] = mapped_column(String(16), nullable=True, default="1")
+    delivery_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     snapshot_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     source_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
@@ -226,6 +235,26 @@ class ContactOutcome(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
     member: Mapped[Member] = relationship("Member", back_populates="outcomes")
+
+
+class IngestDelivery(Base):
+    """Tracks processed feed deliveries per tenant for retry-safe v2 idempotency."""
+
+    __tablename__ = "ingest_deliveries"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "delivery_id", name="uq_ingest_deliveries_tenant_delivery"),
+        Index("ix_ingest_deliveries_tenant_received", "tenant_id", "received_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("tenants.tenant_id", ondelete="RESTRICT"), nullable=False
+    )
+    delivery_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    feed_version: Mapped[str] = mapped_column(String(16), nullable=False)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
 class AuditEvent(Base):

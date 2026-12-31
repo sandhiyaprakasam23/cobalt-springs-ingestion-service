@@ -22,6 +22,8 @@ from app.repositories.store import (
 from app.schemas import (
     AdminStatusResponse,
     ClaimSummary,
+    ConsentClearanceRequest,
+    ConsentClearanceResponse,
     ContactOutcomeCreate,
     ContactOutcomeResponse,
     MemberDetailResponse,
@@ -38,6 +40,8 @@ def _to_member_summary(member: Member) -> MemberSummaryResponse:
     eligibility = evaluate_contact_eligibility(
         deceased_date=member.deceased_date,
         contact_prefs_raw=member.contact_prefs_raw,
+        consent_opt_out_sticky=bool(member.consent_opt_out_sticky),
+        consent_outreach=member.consent_outreach,
     )
     gap_codes = sorted(g.measure_code for g in member.gaps)
     latest_outcome = member.outcomes[0].outcome if member.outcomes else None
@@ -119,9 +123,16 @@ def get_member_detail_service(
         consent_phone=member.consent_phone,
         consent_sms=member.consent_sms,
         do_not_contact=member.do_not_contact,
+        consent_outreach=member.consent_outreach,
+        consent_opt_out_sticky=bool(member.consent_opt_out_sticky),
+        consent_cleared_at=member.consent_cleared_at,
+        consent_cleared_by=member.consent_cleared_by,
         deceased_date=member.deceased_date,
         source_snapshot_date=member.source_snapshot_date,
         source_page=member.source_page,
+        feed_version=member.feed_version,
+        source_updated_at_utc=member.source_updated_at_utc,
+        field_timestamps=member.field_timestamps,
         claims=[
             ClaimSummary(
                 code=c.code,
@@ -155,6 +166,8 @@ def get_worklist_service(
         eligibility = evaluate_contact_eligibility(
             deceased_date=member.deceased_date,
             contact_prefs_raw=member.contact_prefs_raw,
+            consent_opt_out_sticky=bool(member.consent_opt_out_sticky),
+            consent_outreach=member.consent_outreach,
         )
         if eligibility.is_callable:
             callable_count += 1
@@ -216,6 +229,8 @@ def record_contact_outcome_service(
     eligibility = evaluate_contact_eligibility(
         deceased_date=member.deceased_date,
         contact_prefs_raw=member.contact_prefs_raw,
+        consent_opt_out_sticky=bool(member.consent_opt_out_sticky),
+        consent_outreach=member.consent_outreach,
     )
     if not eligibility.is_callable:
         audit_repo.record(
@@ -313,4 +328,97 @@ def get_admin_status_service(*, session: Session, tenant_id: str) -> AdminStatus
         warning_count=latest_run.warning_count if latest_run else 0,
         last_successful_ingestion_at=last_ok.completed_at if last_ok else None,
         snapshot_date=latest_run.snapshot_date if latest_run else None,
+    )
+
+
+def clear_consent_opt_out_service(
+    *,
+    session: Session,
+    tenant_id: str,
+    member_id: str,
+    payload: ConsentClearanceRequest,
+    actor: str | None = None,
+) -> ConsentClearanceResponse:
+    """
+    Explicit human-authorized workflow to lift a sticky opt-out restriction.
+    Always writes an immutable audit event with actor, justification, and UTC timestamp.
+    """
+    member_repo = MemberRepository(session)
+    audit_repo = AuditRepository(session)
+
+    member = member_repo.get_by_member_id(tenant_id, member_id)
+    if member is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Member '{member_id}' not found for tenant '{tenant_id}'.",
+        )
+
+    now = datetime.now(timezone.utc)
+    previous_sticky = bool(member.consent_opt_out_sticky)
+    existing_sms = bool(member.consent_sms) if isinstance(member.consent_sms, bool) else False
+
+    member.consent_opt_out_sticky = False
+    member.consent_outreach = "granted"
+    member.consent_phone = True
+    member.do_not_contact = False
+    member.consent_cleared_at = now
+    member.consent_cleared_by = payload.authorized_by.strip()
+    member.contact_prefs_raw = {
+        "phone": True,
+        "sms": existing_sms,
+        "do_not_contact": False,
+        "outreach": "granted",
+        "cleared_by": payload.authorized_by.strip(),
+        "cleared_at": now.isoformat(),
+    }
+    member.updated_at = now
+
+    # Keep field timestamp & flags consistent with the explicit human clearance
+    flags = [f for f in (member.data_quality_flags or []) if f != "consent_granted_blocked_by_sticky_opt_out"]
+    member.data_quality_flags = flags
+
+    audit_event_id = str(uuid.uuid4())
+    audit_repo.record(
+        event_id=audit_event_id,
+        tenant_id=tenant_id,
+        event_type="consent.opt_out_cleared",
+        entity_type="member",
+        entity_id=member_id,
+        actor=payload.authorized_by.strip(),
+        details={
+            "previous_opt_out_sticky": previous_sticky,
+            "reason": payload.reason.strip(),
+            "api_actor": actor,
+        },
+    )
+    session.commit()
+
+    eligibility = evaluate_contact_eligibility(
+        deceased_date=member.deceased_date,
+        contact_prefs_raw=member.contact_prefs_raw,
+        consent_opt_out_sticky=bool(member.consent_opt_out_sticky),
+        consent_outreach=member.consent_outreach,
+    )
+    logger.info(
+        "Explicitly cleared sticky opt-out consent",
+        extra={
+            "safe_fields": {
+                "tenant_id": tenant_id,
+                "member_id": member_id,
+                "audit_event_id": audit_event_id,
+                "previous_opt_out_sticky": previous_sticky,
+                "is_callable": eligibility.is_callable,
+            }
+        },
+    )
+    return ConsentClearanceResponse(
+        tenant_id=tenant_id,
+        member_id=member_id,
+        previous_opt_out_sticky=previous_sticky,
+        consent_opt_out_sticky=False,
+        consent_outreach="granted",
+        is_callable=eligibility.is_callable,
+        authorized_by=payload.authorized_by.strip(),
+        cleared_at=now,
+        audit_event_id=audit_event_id,
     )

@@ -4,6 +4,7 @@ from app.models.entities import (
     AuditEvent,
     Claim,
     ContactOutcome,
+    IngestDelivery,
     IngestRun,
     Member,
     MemberGap,
@@ -16,6 +17,7 @@ __all__ = [
     "MemberGap",
     "Claim",
     "IngestRun",
+    "IngestDelivery",
     "ContactOutcome",
     "AuditEvent",
 ]

@@ -120,7 +120,9 @@ All `/api/v1/tenants/{tenant_id}/*` endpoints require `Authorization: Bearer <to
 | `GET` | `/health` | Liveness probe |
 | `GET` | `/ready` | Database readiness probe (`SELECT 1`; `503` if down) |
 | `GET` | `/api/v1/admin/status` | Minimal PII-free HTML status page (supports `?format=json` and `Accept: application/json`) |
-| `POST` | `/api/v1/tenants/{tenant_id}/ingest` | Idempotent ingestion & merge run (returns counts & validation summary) |
+| `POST` | `/api/v1/tenants/{tenant_id}/ingest` | Idempotent v1 ingestion & merge run (preserves v2-timestamped fields and sticky opt-outs) |
+| `POST` | `/api/v1/tenants/{tenant_id}/ingest/v2` | Idempotent Atlasyn v2 ingestion with field-level `source_updated_at` merge & `delivery_id` deduplication |
+| `POST` | `/api/v1/tenants/{tenant_id}/members/{member_id}/consent/clear-opt-out` | Explicit human-authorized clearance to lift a sticky opt-out (`confirmation: true` + audited) |
 | `GET` | `/api/v1/tenants/{tenant_id}/members` | Paginated member list (`page`, `page_size`, `care_manager`, `search`) |
 | `GET` | `/api/v1/tenants/{tenant_id}/members/{member_id}` | Full member details, open care gaps, claims, consent flags, and outcome history |
 | `GET` | `/api/v1/tenants/{tenant_id}/worklist/{care_manager}` | Prioritized worklist (`open_gap_count DESC, risk_score DESC, member_id ASC`; optional `callable_only=true`) |
@@ -178,6 +180,50 @@ To deploy on Render:
    ```
    Clear the variable from your shell when finished (`Remove-Item Env:DATABASE_URL`). Never paste or commit the hosted connection URL or credentials.
 6. Verify live URLs: `/health`, `/ready`, `/api/v1/admin/status` (no PII), an authenticated `/api/v1/tenants/cobalt-springs/members` call, and a `422` block on a `do_not_contact` member.
+
+## Atlasyn v2 Feed Support (Alongside v1)
+
+Atlasyn v2 (`feed_version: "2"`, `data/members_v2_overlap.json`, `data/v2_changelog.md`) is supported alongside all existing v1 endpoints with zero breaking changes. Run via `POST /api/v1/tenants/{tenant_id}/ingest/v2` or:
+```powershell
+python scripts\ingest_v2.py --tenant cobalt-springs --file data\members_v2_overlap.json
+```
+
+### v1 → v2 Field Mapping & Normalization
+| v1 Field | v2 Field | Handling |
+|---|---|---|
+| `member_id` | `member_ref` | Tenant-scoped golden-record key `(tenant_id, member_id)` |
+| `first_name` / `last_name` | `name.given` / `name.family` | Field-level timestamp merge |
+| `phone` | `telecom.phone` | Supports both `(XXX) XXX-XXXX` and `XXX-XXX-XXXX`; raw value preserved |
+| `preferred_language` | `telecom.language` | Field-level timestamp merge |
+| `care_manager` | `assignment.care_manager` | Field-level timestamp merge |
+| `risk_score` | `risk.score` | Accepts float, int, or numeric string (e.g. `"1.87"`) as `Numeric(10,4)` |
+| `open_gaps` | `quality.open_gaps` | `null` preserves existing gaps; `[]` clears gaps only when newer |
+| `last_contact_at` / `outcome` | `last_contact.at` / `outcome` | Maps `left_voicemail` → `voicemail`; `null` preserves existing values |
+| `deceased_date` | `vital_status.deceased_on` | `null` preserves existing value; non-null blocks outreach |
+| `contact_prefs` | `consent.outreach` (`granted`/`revoked`) | Sticky opt-out enforced across both feeds |
+| `sex`, `birth_year` | *(not in v2)* | Existing golden-record values preserved; `null` for v2-only members |
+
+### Merge Rules & Assumptions
+1. **Per-field `source_updated_at` precedence:** Strictly newer UTC timestamp wins for each field individually (tracked in `members.field_timestamps`).
+2. **Late v1 safety:** v1 records carry no `source_updated_at` and are strictly older than every v2 record; a late v1 delivery **never** overwrites fields written by v2.
+3. **Sticky opt-out consent:** If either v1 (`do_not_contact=true` or `phone=false`) or v2 (`consent.outreach="revoked"`) indicates opt-out/revocation, the restriction is persisted (`consent_opt_out_sticky=true`) and blocks outreach (`422`). A v2 `"granted"` value **never** automatically lifts an existing opt-out.
+4. **Explicit human clearance:** Only `POST /api/v1/tenants/{tenant_id}/members/{member_id}/consent/clear-opt-out` (requiring `authorized_by`, `reason`, and `confirmation: true`) can lift a sticky opt-out, recording an immutable `consent.opt_out_cleared` audit event.
+5. **Null semantics (assumption):** In v2, `null` means *unknown / not supplied* — existing golden-record values are preserved. Documented trade-off: deliberate clearing of a non-gap scalar field (e.g., retracting a wrong `deceased_date`) requires an explicit amendment workflow rather than sending `null`.
+6. **Delivery retry idempotency:** `ingest_deliveries` enforces uniqueness on `(tenant_id, delivery_id)`; identical retries become safe no-ops, and repeated `member_ref` records inside one batch are deduplicated.
+
+### v2 Risks & Deferred Work
+- **Risks:** (a) No automated retraction workflow for clearing erroneous `deceased_date` / scalar fields via `null`. (b) Single-tenant API token does not enforce role separation between normal outreach callers and `clear-opt-out` compliance officers. (c) `members.field_timestamps` JSON increases per-row metadata size slightly and requires `alembic upgrade head` (`0002_atlasyn_v2_support`) before running v2 code. (d) Probable near-duplicate pairs across distinct `member_id`s remain unmerged for safety.
+- **Deferred work:** RBAC / separate compliance scope for `clear-opt-out`, dead-letter queue for malformed v2 records at 5M scale, automated v2-only schema contract monitoring, and explicit retraction events for clearing erroneous dates.
+
+### Rollback Procedure (`0002_atlasyn_v2_support`)
+1. Stop incoming v2 ingestion traffic and revert the application deployment to the previous verified v1 release (`822a058`).
+2. Take a PostgreSQL backup (`pg_dump`) before downgrading schema.
+3. Run the reversible migration downgrade:
+   ```powershell
+   alembic downgrade 0001_initial_schema
+   ```
+   *(Drops `ingest_deliveries` and the additive v2 columns on `members` and `ingest_runs`; existing v1 `members`, `member_gaps`, `claims`, and `contact_outcomes` rows remain intact.)*
+4. Note: Any v2-only members inserted prior to rollback (e.g. `SYN-M-900417`) have `sex=NULL, birth_year=NULL` and remain valid in `members`; remove or archive them explicitly only if clinically/operationally required.
 
 ## Key Assumptions
 - The 7 local JSON files in `data/` are the authoritative initial export; external `.example` URLs are never called.

@@ -13,9 +13,11 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.core.validators import (
+    ALLOWED_V2_CONSENT,
     REQUIRED_MEMBER_FIELDS,
     classify_phone,
     compute_canonical_hash,
+    normalize_v2_outcome,
     parse_iso_date,
     parse_iso_timestamp_utc,
     parse_risk_score,
@@ -24,9 +26,11 @@ from app.models import IngestRun
 from app.repositories.store import (
     AuditRepository,
     ClaimRepository,
+    IngestDeliveryRepository,
     MemberRepository,
     TenantRepository,
 )
+from app.services.merge import merge_into_golden_record
 
 logger = logging.getLogger(__name__)
 
@@ -324,19 +328,32 @@ def run_ingestion(
         )
 
         for row, open_gaps in validated_members:
-            outcome = member_repo.upsert_member_record(row)
-            if outcome == "inserted":
-                inserted_count += 1
-            elif outcome == "updated":
-                updated_count += 1
-            else:
-                unchanged_count += 1
-            member_repo.replace_member_gaps(
-                tenant_id=tenant_id,
-                member_id=row["member_id"],
-                measure_codes=open_gaps,
-                snapshot_date=snapshot_date,
+            existing = member_repo.get_by_member_id(tenant_id, row["member_id"], include_relations=True)
+            existing_gaps = [g.measure_code for g in existing.gaps] if existing is not None else []
+            merged_row, merged_gaps, merge_warnings, outcome = merge_into_golden_record(
+                existing=existing,
+                existing_gaps=existing_gaps,
+                incoming_row=row,
+                incoming_gaps=open_gaps,
+                feed_version="1",
+                source_updated_at_utc=None,
             )
+            if merge_warnings:
+                warning_count += len(merge_warnings)
+            if outcome == "unchanged":
+                unchanged_count += 1
+            else:
+                member_repo.upsert_member_record(merged_row)
+                if outcome == "inserted":
+                    inserted_count += 1
+                else:
+                    updated_count += 1
+                member_repo.replace_member_gaps(
+                    tenant_id=tenant_id,
+                    member_id=merged_row["member_id"],
+                    measure_codes=merged_gaps,
+                    snapshot_date=merged_row.get("source_snapshot_date") or snapshot_date,
+                )
 
         known_member_ids = member_repo.existing_member_id_set(tenant_id)
         for raw_claim in raw_claims:
@@ -472,6 +489,413 @@ def run_ingestion(
             session.commit()
         logger.error(
             "Ingestion run failed",
+            extra={"safe_fields": {"tenant_id": tenant_id, "run_id": run_id, "error_type": type(exc).__name__}},
+        )
+        raise
+
+
+def _validate_and_normalize_v2_record(
+    *,
+    tenant_id: str,
+    raw: dict[str, Any],
+) -> tuple[dict[str, Any] | None, list[str] | None, datetime | None, list[str], str | None]:
+    """
+    Validate and map an Atlasyn v2 member record using the actual v2 changelog schema.
+    Returns (normalized_row, open_gaps_or_none, source_updated_at_utc, quality_flags, reject_reason).
+    Note: null fields stay None so the merge engine preserves existing golden-record values.
+    """
+    if not isinstance(raw, dict):
+        return None, None, None, [], "v2_record_not_object"
+
+    member_ref = raw.get("member_ref")
+    if not isinstance(member_ref, str) or not member_ref.strip():
+        return None, None, None, [], "missing_required_field:member_ref"
+    member_id = member_ref.strip()
+
+    source_updated_at_utc, src_ts_err = parse_iso_timestamp_utc(raw.get("source_updated_at"))
+    if src_ts_err or source_updated_at_utc is None:
+        return None, None, None, [], "missing_or_invalid_source_updated_at"
+
+    name = raw.get("name") if isinstance(raw.get("name"), dict) else {}
+    telecom = raw.get("telecom") if isinstance(raw.get("telecom"), dict) else {}
+    assignment = raw.get("assignment") if isinstance(raw.get("assignment"), dict) else {}
+    risk = raw.get("risk") if isinstance(raw.get("risk"), dict) else {}
+    quality = raw.get("quality") if isinstance(raw.get("quality"), dict) else {}
+    last_contact = raw.get("last_contact") if isinstance(raw.get("last_contact"), dict) else {}
+    vital_status = raw.get("vital_status") if isinstance(raw.get("vital_status"), dict) else {}
+    consent = raw.get("consent") if isinstance(raw.get("consent"), dict) else {}
+
+    flags: list[str] = []
+
+    first_name = name.get("given") if isinstance(name.get("given"), str) and name.get("given").strip() else None
+    last_name = name.get("family") if isinstance(name.get("family"), str) and name.get("family").strip() else None
+    preferred_language = (
+        telecom.get("language").strip()
+        if isinstance(telecom.get("language"), str) and telecom.get("language").strip()
+        else None
+    )
+    care_manager = (
+        assignment.get("care_manager").strip()
+        if isinstance(assignment.get("care_manager"), str) and assignment.get("care_manager").strip()
+        else None
+    )
+
+    # Phone (preserve verbatim, validate without mutating)
+    phone_in = telecom.get("phone")
+    phone_raw: str | None = None
+    phone_valid = False
+    phone_issue: str | None = None
+    if phone_in is not None:
+        phone_raw = phone_in if isinstance(phone_in, str) else str(phone_in)
+        phone_valid, phone_issue = classify_phone(phone_in)
+        if not phone_valid and phone_issue:
+            flags.append(f"invalid_phone:{phone_issue}")
+
+    # risk.score (supports float, int, or numeric string like "1.87")
+    risk_score = None
+    if risk.get("score") is not None:
+        risk_score, risk_err = parse_risk_score(risk.get("score"))
+        if risk_err:
+            return None, None, None, [], risk_err
+
+    # quality.open_gaps (None means unknown/not supplied; [] is valid empty list)
+    open_gaps: list[str] | None = None
+    if "open_gaps" in quality and quality.get("open_gaps") is not None:
+        gaps_raw = quality.get("open_gaps")
+        if not isinstance(gaps_raw, list) or not all(isinstance(g, str) and g.strip() for g in gaps_raw):
+            return None, None, None, [], "invalid_open_gaps"
+        open_gaps = sorted({g.strip() for g in gaps_raw})
+
+    # last_contact.at & last_contact.outcome (null -> unknown/preserve golden record)
+    lc_at_raw = last_contact.get("at") if isinstance(last_contact.get("at"), str) else None
+    lc_at_utc = None
+    if last_contact.get("at") is not None:
+        lc_at_utc, lc_ts_err = parse_iso_timestamp_utc(last_contact.get("at"))
+        if lc_ts_err:
+            flags.append(lc_ts_err)
+    lc_outcome, lc_out_err = normalize_v2_outcome(last_contact.get("outcome"))
+    if lc_out_err:
+        flags.append(lc_out_err)
+
+    # vital_status.deceased_on (null -> unknown/preserve golden record)
+    deceased_date, dec_err = parse_iso_date(vital_status.get("deceased_on"))
+    if dec_err:
+        flags.append("invalid_deceased_date")
+
+    # consent.outreach ("granted" or "revoked"; null/absent -> unknown/preserve golden record)
+    outreach_raw = consent.get("outreach")
+    consent_outreach: str | None = None
+    consent_phone: bool | None = None
+    do_not_contact: bool | None = None
+    consent_opt_out_sticky = False
+    if outreach_raw is not None:
+        if not isinstance(outreach_raw, str) or outreach_raw.strip().lower() not in ALLOWED_V2_CONSENT:
+            flags.append("missing_or_malformed_consent")
+        else:
+            consent_outreach = outreach_raw.strip().lower()
+            if consent_outreach == "revoked":
+                consent_phone = False
+                do_not_contact = True
+                consent_opt_out_sticky = True
+            else:
+                consent_phone = True
+                do_not_contact = False
+
+    normalized_row = {
+        "tenant_id": tenant_id,
+        "member_id": member_id,
+        "first_name": first_name,
+        "last_name": last_name,
+        "sex": None,
+        "birth_year": None,
+        "preferred_language": preferred_language,
+        "phone_raw": phone_raw,
+        "phone_valid": phone_valid,
+        "phone_issue": phone_issue,
+        "care_manager": care_manager,
+        "risk_score": risk_score,
+        "open_gap_count": len(open_gaps) if open_gaps is not None else 0,
+        "last_contact_at_raw": lc_at_raw,
+        "last_contact_at_utc": lc_at_utc,
+        "last_contact_outcome": lc_outcome,
+        "timestamp_after_snapshot": False,
+        "contact_prefs_raw": None,
+        "consent_phone": consent_phone,
+        "consent_sms": None,
+        "do_not_contact": do_not_contact,
+        "consent_outreach": consent_outreach,
+        "consent_opt_out_sticky": consent_opt_out_sticky,
+        "deceased_date": deceased_date,
+        "source_snapshot_date": None,
+        "source_page": None,
+        "feed_version": "2",
+        "source_updated_at_utc": source_updated_at_utc,
+        "field_timestamps": {},
+        "data_quality_flags": sorted(set(flags)),
+    }
+    return normalized_row, open_gaps, source_updated_at_utc, flags, None
+
+
+def run_ingestion_v2(
+    *,
+    session: Session,
+    tenant_id: str,
+    payload: dict[str, Any] | None = None,
+    file_path: Path | None = None,
+    actor: str | None = None,
+) -> IngestRun:
+    """
+    Execute an idempotent, field-level timestamp-merged Atlasyn v2 delivery ingestion.
+    - Deduplicates repeated delivery_id retries via ingest_deliveries.
+    - Deduplicates repeated member_ref entries inside the same delivery (keeping newest source_updated_at).
+    - Preserves sticky opt-out consent and existing contact_outcomes.
+    """
+    run_id = str(uuid.uuid4())
+    started_at = _utcnow()
+
+    tenant_repo = TenantRepository(session)
+    member_repo = MemberRepository(session)
+    delivery_repo = IngestDeliveryRepository(session)
+    audit_repo = AuditRepository(session)
+
+    tenant_repo.upsert_tenant(tenant_id=tenant_id, display_name=tenant_id.replace("-", " ").title())
+
+    ingest_run = IngestRun(
+        run_id=run_id,
+        tenant_id=tenant_id,
+        status="running",
+        feed_version="2",
+        source_path=str(file_path) if file_path else "inline_v2_payload",
+        started_at=started_at,
+    )
+    session.add(ingest_run)
+    session.commit()
+
+    try:
+        if payload is None:
+            if file_path is None or not file_path.exists():
+                raise FileNotFoundError(f"Atlasyn v2 file not found: {file_path}")
+            payload = json.loads(file_path.read_text(encoding="utf-8"))
+
+        if not isinstance(payload, dict):
+            raise ValueError("Atlasyn v2 payload must be a JSON object.")
+
+        feed_version = str(payload.get("feed_version", "")).strip()
+        if feed_version != "2":
+            raise ValueError(f"Unsupported feed_version '{feed_version}'; expected '2'.")
+
+        delivery_id = str(payload.get("delivery_id", "")).strip()
+        if not delivery_id:
+            raise ValueError("Atlasyn v2 payload requires a non-empty delivery_id.")
+
+        records = payload.get("records")
+        if not isinstance(records, list):
+            raise ValueError("Atlasyn v2 payload 'records' must be a list.")
+
+        payload_hash = compute_canonical_hash(payload)
+        ingest_run.delivery_id = delivery_id
+        ingest_run.total_member_records = len(records)
+
+        # Check delivery_id idempotency (retry of same delivery)
+        existing_delivery = delivery_repo.get_delivery(tenant_id, delivery_id)
+        if existing_delivery is not None:
+            ingest_run.status = "completed"
+            ingest_run.unchanged_count = len(records)
+            ingest_run.validation_summary = {
+                "feed_version": "2",
+                "delivery_id": delivery_id,
+                "duplicate_delivery_retry": True,
+                "original_run_id": existing_delivery.run_id,
+            }
+            ingest_run.completed_at = _utcnow()
+            audit_repo.record(
+                event_id=str(uuid.uuid4()),
+                tenant_id=tenant_id,
+                event_type="ingest.v2_duplicate_delivery",
+                entity_type="ingest_run",
+                entity_id=run_id,
+                actor=actor,
+                details={"delivery_id": delivery_id, "original_run_id": existing_delivery.run_id},
+            )
+            session.commit()
+            return ingest_run
+
+        inserted_count = 0
+        updated_count = 0
+        unchanged_count = 0
+        rejected_count = 0
+        duplicate_count = 0
+        warning_count = 0
+        invalid_phone_ids: list[str] = []
+        blocked_opt_out_lifts: list[str] = []
+        rejected_reasons: list[dict[str, Any]] = []
+        seen_by_id: dict[str, str] = {}
+
+        # Sort by source_updated_at ascending so if one batch has two different timestamps for
+        # the same member_ref, older is applied first and newer wins cleanly field-by-field.
+        normalized_items: list[tuple[dict[str, Any], list[str] | None, datetime, list[str], str]] = []
+        for raw in records:
+            row, open_gaps, src_ts, flags, reject_reason = _validate_and_normalize_v2_record(
+                tenant_id=tenant_id,
+                raw=raw,
+            )
+            if reject_reason or row is None or src_ts is None:
+                rejected_count += 1
+                rejected_reasons.append(
+                    {
+                        "record_type": "member_v2",
+                        "member_id": raw.get("member_ref") if isinstance(raw, dict) else None,
+                        "reason": reject_reason or "invalid_v2_record",
+                    }
+                )
+                continue
+            mid = row["member_id"]
+            rec_sig = compute_canonical_hash(raw)
+            if mid in seen_by_id and seen_by_id[mid] == rec_sig:
+                duplicate_count += 1
+                continue
+            seen_by_id[mid] = rec_sig
+            normalized_items.append((row, open_gaps, src_ts, flags, rec_sig))
+
+        normalized_items.sort(key=lambda item: item[2])
+
+        for row, open_gaps, src_ts, flags, _sig in normalized_items:
+            mid = row["member_id"]
+            existing = member_repo.get_by_member_id(tenant_id, mid, include_relations=True)
+            if existing is None:
+                # Brand-new v2-only record requires core non-null identity fields
+                missing = [
+                    k for k in ("first_name", "last_name", "care_manager", "risk_score") if row.get(k) is None
+                ]
+                if missing:
+                    rejected_count += 1
+                    rejected_reasons.append(
+                        {"record_type": "member_v2", "member_id": mid, "reason": f"new_member_missing:{','.join(missing)}"}
+                    )
+                    continue
+                existing_gaps: list[str] = []
+            else:
+                existing_gaps = [g.measure_code for g in existing.gaps]
+
+            merged_row, merged_gaps, merge_warnings, outcome = merge_into_golden_record(
+                existing=existing,
+                existing_gaps=existing_gaps,
+                incoming_row=row,
+                incoming_gaps=open_gaps,
+                feed_version="2",
+                source_updated_at_utc=src_ts,
+            )
+
+            if flags:
+                warning_count += len(flags)
+                if row.get("phone_raw") is not None and not row["phone_valid"]:
+                    invalid_phone_ids.append(mid)
+            if merge_warnings:
+                warning_count += len(merge_warnings)
+                if "consent_granted_blocked_by_sticky_opt_out" in merge_warnings:
+                    blocked_opt_out_lifts.append(mid)
+
+            if outcome == "unchanged":
+                unchanged_count += 1
+            else:
+                member_repo.upsert_member_record(merged_row)
+                if outcome == "inserted":
+                    inserted_count += 1
+                else:
+                    updated_count += 1
+                member_repo.replace_member_gaps(
+                    tenant_id=tenant_id,
+                    member_id=mid,
+                    measure_codes=merged_gaps,
+                    snapshot_date=merged_row.get("source_snapshot_date"),
+                )
+
+        delivery_repo.record_delivery(
+            tenant_id=tenant_id,
+            delivery_id=delivery_id,
+            feed_version="2",
+            payload_hash=payload_hash,
+            run_id=run_id,
+        )
+
+        final_status = (
+            "completed_with_warnings"
+            if (rejected_count > 0 or warning_count > 0 or duplicate_count > 0)
+            else "completed"
+        )
+        ingest_run.status = final_status
+        ingest_run.inserted_count = inserted_count
+        ingest_run.updated_count = updated_count
+        ingest_run.unchanged_count = unchanged_count
+        ingest_run.rejected_count = rejected_count
+        ingest_run.duplicate_count = duplicate_count
+        ingest_run.warning_count = warning_count
+        ingest_run.validation_summary = {
+            "feed_version": "2",
+            "delivery_id": delivery_id,
+            "duplicate_delivery_retry": False,
+            "invalid_phone_member_ids": sorted(set(invalid_phone_ids)),
+            "blocked_opt_out_lift_member_ids": sorted(set(blocked_opt_out_lifts)),
+            "rejected_details": rejected_reasons[:50],
+        }
+        ingest_run.completed_at = _utcnow()
+
+        audit_repo.record(
+            event_id=str(uuid.uuid4()),
+            tenant_id=tenant_id,
+            event_type=f"ingest_v2.{final_status}",
+            entity_type="ingest_run",
+            entity_id=run_id,
+            actor=actor,
+            details={
+                "delivery_id": delivery_id,
+                "inserted": inserted_count,
+                "updated": updated_count,
+                "unchanged": unchanged_count,
+                "rejected": rejected_count,
+                "duplicates": duplicate_count,
+                "warnings": warning_count,
+                "blocked_opt_out_lifts": len(set(blocked_opt_out_lifts)),
+            },
+        )
+        session.commit()
+        logger.info(
+            "Atlasyn v2 ingestion run finished",
+            extra={
+                "safe_fields": {
+                    "tenant_id": tenant_id,
+                    "run_id": run_id,
+                    "delivery_id": delivery_id,
+                    "status": final_status,
+                    "inserted": inserted_count,
+                    "updated": updated_count,
+                    "unchanged": unchanged_count,
+                    "rejected": rejected_count,
+                    "duplicates": duplicate_count,
+                }
+            },
+        )
+        return ingest_run
+
+    except Exception as exc:
+        session.rollback()
+        failed_run = session.get(IngestRun, ingest_run.id)
+        if failed_run is not None:
+            failed_run.status = "failed"
+            failed_run.error_summary = f"{type(exc).__name__}: {str(exc)[:800]}"
+            failed_run.completed_at = _utcnow()
+            audit_repo.record(
+                event_id=str(uuid.uuid4()),
+                tenant_id=tenant_id,
+                event_type="ingest_v2.failed",
+                entity_type="ingest_run",
+                entity_id=run_id,
+                actor=actor,
+                details={"error_type": type(exc).__name__},
+            )
+            session.commit()
+        logger.error(
+            "Atlasyn v2 ingestion run failed",
             extra={"safe_fields": {"tenant_id": tenant_id, "run_id": run_id, "error_type": type(exc).__name__}},
         )
         raise

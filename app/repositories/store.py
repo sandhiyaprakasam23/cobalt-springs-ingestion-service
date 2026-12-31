@@ -9,7 +9,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.orm import Session, selectinload
 
-from app.models import AuditEvent, Claim, ContactOutcome, IngestRun, Member, MemberGap, Tenant
+from app.models import AuditEvent, Claim, ContactOutcome, IngestDelivery, IngestRun, Member, MemberGap, Tenant
 
 
 def _get_upsert_fn(session: Session):
@@ -323,6 +323,38 @@ class IngestRunRepository:
             .limit(1)
         )
         return self.session.execute(stmt).scalar_one_or_none()
+
+
+class IngestDeliveryRepository:
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+    def get_delivery(self, tenant_id: str, delivery_id: str) -> IngestDelivery | None:
+        stmt = select(IngestDelivery).where(
+            IngestDelivery.tenant_id == tenant_id,
+            IngestDelivery.delivery_id == delivery_id,
+        )
+        return self.session.execute(stmt).scalar_one_or_none()
+
+    def record_delivery(
+        self,
+        *,
+        tenant_id: str,
+        delivery_id: str,
+        feed_version: str,
+        payload_hash: str,
+        run_id: str,
+    ) -> None:
+        self.session.add(
+            IngestDelivery(
+                tenant_id=tenant_id,
+                delivery_id=delivery_id,
+                feed_version=feed_version,
+                payload_hash=payload_hash,
+                run_id=run_id,
+                received_at=utcnow(),
+            )
+        )
 
 
 class AuditRepository:
